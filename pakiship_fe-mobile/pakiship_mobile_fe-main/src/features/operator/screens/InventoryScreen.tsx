@@ -58,7 +58,7 @@ function ScanModal({ visible, onCancel, onScanned }: {
       requestPermission();
     }
     if (visible) {
-      setScanned(false);
+      setScanned(false); // reset on open so camera is always ready
     }
   }, [visible, permission]);
 
@@ -67,6 +67,8 @@ function ScanModal({ visible, onCancel, onScanned }: {
     setScanned(true);
     Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
     onScanned(data);
+    // Reset after 2s so operator can re-scan if wrong QR
+    setTimeout(() => setScanned(false), 2000);
   };
 
   if (!visible) return null;
@@ -263,7 +265,7 @@ function ReportLostModal({ visible, onClose, onSubmitted }: { visible: boolean; 
   );
 }
 
-function ParcelCard({ parcel, onReceive, onPickup, onDispatch }: { parcel: HubParcel; onReceive: (p: HubParcel) => void; onPickup: (p: HubParcel) => void; onDispatch: (p: HubParcel) => void }) {
+function ParcelCard({ parcel, onReceive, onPickup, onDispatch, processing }: { parcel: HubParcel; onReceive: (p: HubParcel) => void; onPickup: (p: HubParcel) => void; onDispatch: (p: HubParcel) => void; processing?: boolean }) {
   const isIncoming = parcel.status === "incoming";
   const isStored = parcel.status === "stored";
   return (
@@ -285,10 +287,18 @@ function ParcelCard({ parcel, onReceive, onPickup, onDispatch }: { parcel: HubPa
       <View style={styles.parcelFooter}>
         <StatusBadge status={parcel.status} />
         {isIncoming && (
-          <TouchableOpacity style={styles.scanBtn} onPress={() => { Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium); onReceive(parcel); }} activeOpacity={0.85}>
-            <Feather name="maximize" size={14} color={COLORS.white} />
-            <Text style={styles.scanBtnText}>Scan & Receive</Text>
-            <Feather name="chevron-right" size={14} color={COLORS.white} />
+          <TouchableOpacity
+            style={[styles.scanBtn, processing && { opacity: 0.5 }]}
+            onPress={() => { if (!processing) { Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium); onReceive(parcel); } }}
+            activeOpacity={0.85}
+            disabled={processing}
+          >
+            {processing
+              ? <ActivityIndicator size="small" color={COLORS.white} />
+              : <Feather name="maximize" size={14} color={COLORS.white} />
+            }
+            <Text style={styles.scanBtnText}>{processing ? "Processing..." : "Scan & Receive"}</Text>
+            {!processing && <Feather name="chevron-right" size={14} color={COLORS.white} />}
           </TouchableOpacity>
         )}
         {isStored && (
@@ -316,6 +326,7 @@ export default function InventoryScreen({
   const [filter, setFilter] = useState<FilterType>("all");
   const [parcels, setParcels] = useState<HubParcel[]>([]);
   const [loading, setLoading] = useState(true);
+  const [processing, setProcessing] = useState(false);  // global lock — prevents duplicate requests
   const [reportModalVisible, setReportModalVisible] = useState(false);
   const [scanParcel, setScanParcel] = useState<HubParcel | null>(null);
   const [showScanSuccess, setShowScanSuccess] = useState(false);
@@ -357,21 +368,59 @@ export default function InventoryScreen({
     setScanParcel(parcel);
   }
 
-  async function handleScanConfirmed() {
-    if (!scanParcel) return;
+  async function handleScanConfirmed(scannedData?: string) {
+    if (!scanParcel || processing) return;
+
+    const recordId = scanParcel.id ?? (scanParcel.draftId ? `incoming-${scanParcel.draftId}` : null);
+    if (!recordId) {
+      Alert.alert("Error", "Cannot identify this parcel. Please try manual entry.");
+      setScanParcel(null);
+      return;
+    }
+
+    // If a QR was scanned, verify it matches this parcel's tracking number
+    if (scannedData) {
+      let scannedTracking = scannedData.trim();
+      try {
+        const parsed = JSON.parse(scannedData);
+        if (parsed.trackingNumber) scannedTracking = parsed.trackingNumber;
+      } catch { /* plain string */ }
+
+      if (
+        scanParcel.trackingNumber &&
+        scannedTracking.toUpperCase() !== scanParcel.trackingNumber.toUpperCase()
+      ) {
+        Alert.alert(
+          "Wrong Parcel",
+          `Scanned QR is for ${scannedTracking}, but selected parcel is ${scanParcel.trackingNumber}. Please scan the correct QR code.`,
+        );
+        return;
+      }
+    }
+
     try {
-      await receiveParcel(scanParcel.id);
+      setProcessing(true);
+      console.log(`[InventoryScreen] calling receiveParcel with recordId="${recordId}"`);
+      await receiveParcel(recordId);
       setShowScanSuccess(true);
       loadParcels();
     } catch (e: any) {
+      console.error(`[InventoryScreen] receiveParcel failed:`, e?.message, e);
       Alert.alert("Error", e?.message ?? "Could not receive parcel.");
       setScanParcel(null);
+    } finally {
+      setProcessing(false);
     }
   }
 
   async function handlePickupConfirmed(parcel: HubParcel) {
+    const recordId = parcel.id ?? (parcel.draftId ? `incoming-${parcel.draftId}` : null);
+    if (!recordId) {
+      Alert.alert("Error", "Cannot identify this parcel.");
+      return;
+    }
     try {
-      await markPickedUp(parcel.id);
+      await markPickedUp(recordId);
       setPickupParcel(parcel);
       setShowPickupSuccess(true);
       loadParcels();
@@ -381,8 +430,13 @@ export default function InventoryScreen({
   }
 
   async function handleDispatch(parcel: HubParcel) {
+    const recordId = parcel.id ?? (parcel.draftId ? `incoming-${parcel.draftId}` : null);
+    if (!recordId) {
+      Alert.alert("Error", "Cannot identify this parcel.");
+      return;
+    }
     try {
-      await dispatchParcel(parcel.id);
+      await dispatchParcel(recordId);
       setDispatchParcelItem(parcel);
       setShowDispatchSuccess(true);
       loadParcels();
@@ -417,8 +471,8 @@ export default function InventoryScreen({
       <ReportLostModal visible={reportModalVisible} onClose={() => setReportModalVisible(false)} onSubmitted={loadParcels} />
       <ScanModal
         visible={!!scanParcel && !showScanSuccess}
-        onCancel={() => setScanParcel(null)}
-        onScanned={handleScanConfirmed}
+        onCancel={() => { if (!processing) setScanParcel(null); }}
+        onScanned={(data) => handleScanConfirmed(data)}
       />
       <ScanSuccessModal
         visible={showScanSuccess}
@@ -459,8 +513,8 @@ export default function InventoryScreen({
           </View>
         ) : (
           filteredParcels.map((p, idx) => (
-            <View key={p.id} ref={idx === 0 ? firstCardRef : undefined}>
-              <ParcelCard parcel={p} onReceive={handleReceive} onPickup={handlePickupConfirmed} onDispatch={handleDispatch} />
+            <View key={p.id ?? p.draftId ?? `parcel-${idx}`} ref={idx === 0 ? firstCardRef : undefined}>
+              <ParcelCard parcel={p} onReceive={handleReceive} onPickup={handlePickupConfirmed} onDispatch={handleDispatch} processing={processing} />
             </View>
           ))
         )}

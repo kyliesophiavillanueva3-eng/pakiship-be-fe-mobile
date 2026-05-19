@@ -284,32 +284,79 @@ export class OperatorDashboardService {
   private async loadKpiMetrics(hubId: string, dayStart: Date) {
     const admin = this.supabaseService.createAdminClient();
     const dayEnd = addDays(dayStart, 1);
-    const [incomingRecords, storedResult, pickedUpResult, customersResult, selectionsResult] = await Promise.all([
-      admin.schema("parcel").from("parcel_hub_records").select("id", { count: "exact", head: true })
-        .eq("hub_id", hubId).gte("received_at", dayStart.toISOString()).lt("received_at", dayEnd.toISOString()),
-      admin.schema("parcel").from("parcel_hub_records").select("id", { count: "exact", head: true })
-        .eq("hub_id", hubId).eq("status", "stored"),
-      admin.schema("parcel").from("parcel_hub_records").select("id", { count: "exact", head: true })
-        .eq("hub_id", hubId).gte("picked_up_at", dayStart.toISOString()).lt("picked_up_at", dayEnd.toISOString()),
-      admin.schema("parcel").from("parcel_hub_records").select("parcel_drafts(user_id)")
-        .eq("hub_id", hubId).gte("received_at", dayStart.toISOString()).lt("received_at", dayEnd.toISOString()),
-      admin.schema("parcel").from("parcel_service_selections").select("parcel_draft_id")
+
+    const [
+      receivedTodayResult,
+      storedResult,
+      pickedUpResult,
+      customersResult,
+      allSelectionsResult,
+      hubRecordDraftIds,
+    ] = await Promise.all([
+      // Parcels physically received at hub today (received_at set when operator scans)
+      admin.schema("parcel").from("parcel_hub_records")
+        .select("id", { count: "exact", head: true })
+        .eq("hub_id", hubId)
+        .gte("received_at", dayStart.toISOString())
+        .lt("received_at", dayEnd.toISOString()),
+
+      // Currently stored at hub (any time, not just today)
+      admin.schema("parcel").from("parcel_hub_records")
+        .select("id", { count: "exact", head: true })
+        .eq("hub_id", hubId)
+        .eq("status", "stored"),
+
+      // Picked up today
+      admin.schema("parcel").from("parcel_hub_records")
+        .select("id", { count: "exact", head: true })
+        .eq("hub_id", hubId)
+        .gte("picked_up_at", dayStart.toISOString())
+        .lt("picked_up_at", dayEnd.toISOString()),
+
+      // Unique customers served today (received parcels)
+      admin.schema("parcel").from("parcel_hub_records")
+        .select("parcel_drafts(user_id)")
+        .eq("hub_id", hubId)
+        .gte("received_at", dayStart.toISOString())
+        .lt("received_at", dayEnd.toISOString()),
+
+      // All bookings assigned to this hub (for incoming count)
+      admin.schema("parcel").from("parcel_service_selections")
+        .select("parcel_draft_id")
+        .eq("hub_id", hubId),
+
+      // Draft IDs already in hub records (already received)
+      admin.schema("parcel").from("parcel_hub_records")
+        .select("parcel_draft_id")
         .eq("hub_id", hubId),
     ]);
 
-    if (incomingRecords.error || storedResult.error || pickedUpResult.error || customersResult.error || selectionsResult.error) {
+    if (
+      receivedTodayResult.error || storedResult.error ||
+      pickedUpResult.error || customersResult.error
+    ) {
+      console.error("[loadKpiMetrics] DB error:", {
+        received: receivedTodayResult.error?.message,
+        stored: storedResult.error?.message,
+        pickedUp: pickedUpResult.error?.message,
+        customers: customersResult.error?.message,
+      });
       throw new InternalServerErrorException("Unable to load dashboard metrics.");
     }
 
-    // Filter selections to only those not yet received
-    const { data: hubRecordIds } = await admin.schema("parcel").from("parcel_hub_records").select("parcel_draft_id").eq("hub_id", hubId);
-    const receivedIds = new Set(hubRecordIds?.map(r => (r as any).parcel_draft_id).filter(Boolean) || []);
-    
-    const trueIncomingCount = (selectionsResult.data ?? [])
-      .filter(s => !receivedIds.has(s.parcel_draft_id)).length;
+    // Incoming = bookings assigned to this hub that haven't been received yet
+    const receivedDraftIds = new Set(
+      (hubRecordDraftIds.data ?? [])
+        .map((r: any) => r.parcel_draft_id)
+        .filter(Boolean)
+    );
+    const trueIncomingCount = (allSelectionsResult.data ?? [])
+      .filter((s) => !receivedDraftIds.has(s.parcel_draft_id)).length;
 
     const uniqueCustomers = new Set(
-      (customersResult.data ?? []).map((row: any) => row.parcel_drafts?.user_id ?? null).filter(Boolean),
+      (customersResult.data ?? [])
+        .map((row: any) => row.parcel_drafts?.user_id ?? null)
+        .filter(Boolean),
     ).size;
 
     return {
@@ -317,6 +364,7 @@ export class OperatorDashboardService {
       currentlyStored: storedResult.count ?? 0,
       pickedUpToday: pickedUpResult.count ?? 0,
       customersServed: uniqueCustomers,
+      receivedToday: receivedTodayResult.count ?? 0,
     };
   }
 
@@ -349,10 +397,21 @@ export class OperatorDashboardService {
   }
 
   private async draftBelongsToHub(draftId: string, draftDropOffPointId: string | null, hubId: string) {
+    // Direct match on drop_off_point_id
     if (draftDropOffPointId === hubId) return true;
 
     const admin = this.supabaseService.createAdminClient();
-    const { data, error } = await admin
+
+    // Look up the hub's name/slug so we can match even if the customer stored a slug
+    const { data: hubRow } = await admin
+      .schema("parcel")
+      .from("drop_off_points")
+      .select("id, name")
+      .eq("id", hubId)
+      .maybeSingle();
+
+    // Check parcel_service_selections by UUID hub_id
+    const { data: byUuid } = await admin
       .schema("parcel")
       .from("parcel_service_selections")
       .select("parcel_draft_id")
@@ -360,12 +419,52 @@ export class OperatorDashboardService {
       .eq("hub_id", hubId)
       .maybeSingle();
 
-    if (error) {
-      console.warn("[draftBelongsToHub] Unable to check service selection:", error.message);
-      return false;
+    if (byUuid) return true;
+
+    // Also check if the draft's drop_off_point_id matches the hub UUID (already done above)
+    // or if the parcel_service_selections row has any hub_id that resolves to this hub
+    if (hubRow) {
+      // Try matching by hub name slug (some bookings store name-based IDs)
+      const slugId = hubRow.name
+        ?.toLowerCase()
+        .replace(/[^a-z0-9]+/g, "-")
+        .replace(/^-|-$/g, "");
+
+      if (slugId && draftDropOffPointId === slugId) return true;
+
+      const { data: bySlug } = await admin
+        .schema("parcel")
+        .from("parcel_service_selections")
+        .select("parcel_draft_id")
+        .eq("parcel_draft_id", draftId)
+        .eq("hub_id", slugId ?? "")
+        .maybeSingle();
+
+      if (bySlug) return true;
     }
 
-    return Boolean(data);
+    // Last resort: the draft is assigned to this hub's drop_off_point_id at all
+    // (parcel_service_selections may store the hub UUID under a different column)
+    const { data: anySelection } = await admin
+      .schema("parcel")
+      .from("parcel_service_selections")
+      .select("hub_id")
+      .eq("parcel_draft_id", draftId)
+      .maybeSingle();
+
+    if (anySelection?.hub_id) {
+      // Resolve the stored hub_id to a UUID and compare
+      const { data: resolvedHub } = await admin
+        .schema("parcel")
+        .from("drop_off_points")
+        .select("id")
+        .or(`id.eq.${anySelection.hub_id},name.ilike.${anySelection.hub_id}`)
+        .maybeSingle();
+
+      if (resolvedHub?.id === hubId) return true;
+    }
+
+    return false;
   }
 
   async getDashboard(session: SessionPayload) {
@@ -524,12 +623,39 @@ export class OperatorDashboardService {
     }
 
     const nowIso = new Date().toISOString();
-    const { data: created, error: createError } = await admin
+
+    // Try insert with operator_user_id first; fall back without it if the column doesn't exist
+    let created: any = null;
+    let createError: any = null;
+
+    const insertWithOperator = await admin
       .schema("parcel")
       .from("parcel_hub_records")
       .insert({ parcel_draft_id: draft.id, hub_id: hubId, operator_user_id: session.userId, status: "incoming", received_at: nowIso })
       .select("id, hub_id, status, storage_location, received_at")
       .single();
+
+    if (insertWithOperator.error) {
+      console.warn("[registerManualEntry] Insert with operator_user_id failed:", insertWithOperator.error.message, insertWithOperator.error.details, insertWithOperator.error.hint);
+
+      // Retry without operator_user_id in case the column doesn't exist in this DB
+      const insertWithout = await admin
+        .schema("parcel")
+        .from("parcel_hub_records")
+        .insert({ parcel_draft_id: draft.id, hub_id: hubId, status: "incoming", received_at: nowIso })
+        .select("id, hub_id, status, storage_location, received_at")
+        .single();
+
+      created = insertWithout.data;
+      createError = insertWithout.error;
+
+      if (createError) {
+        console.error("[registerManualEntry] Fallback insert also failed:", createError.message, createError.details, createError.hint, "| draft.id:", draft.id, "| hubId:", hubId);
+      }
+    } else {
+      created = insertWithOperator.data;
+    }
+
     if (createError || !created) throw new InternalServerErrorException("Unable to register the parcel at this hub.");
 
     await admin.schema("parcel").from("parcel_drafts").update({
@@ -573,18 +699,23 @@ export class OperatorDashboardService {
       ? recordId.replace("incoming-", "")
       : recordId;
 
+    console.log(`[updateParcelStatus] START recordId="${recordId}" clean="${cleanRecordId}" hub="${hubId}" status="${normalized}"`);
+
+    const selectClause = `
+      id, hub_id, status, storage_location, received_at, picked_up_at,
+      parcel_drafts (
+        id, user_id, tracking_number, sender_name, receiver_name, receiver_phone,
+        pickup_address, delivery_address, distance_text, service_id, service_price,
+        drop_off_point_id, drop_off_point_name, drop_off_point_address, status,
+        parcel_draft_items ( id, size, quantity, item_type )
+      )
+    `;
+
+    // First try: look up by hub record UUID
     let finalRecord = await admin
       .schema("parcel")
       .from("parcel_hub_records")
-      .select(`
-        id, hub_id, status, storage_location, received_at, picked_up_at,
-        parcel_drafts (
-          id, user_id, tracking_number, sender_name, receiver_name, receiver_phone,
-          pickup_address, delivery_address, distance_text, service_id, service_price,
-          drop_off_point_id, drop_off_point_name, drop_off_point_address, status,
-          parcel_draft_items ( id, size, quantity, item_type )
-        )
-      `)
+      .select(selectClause)
       .eq("id", cleanRecordId)
       .eq("hub_id", hubId)
       .maybeSingle<ParcelHubRecordRow>()
@@ -592,6 +723,26 @@ export class OperatorDashboardService {
         if (res.error) throw new InternalServerErrorException("Unable to load the parcel record.");
         return res.data;
       });
+
+    console.log(`[updateParcelStatus] lookup by record id: ${finalRecord ? "FOUND" : "not found"}`);
+
+    // Second try: cleanRecordId might be a draft ID (from "incoming-<draftId>" prefix)
+    if (!finalRecord) {
+      const byDraftId = await admin
+        .schema("parcel")
+        .from("parcel_hub_records")
+        .select(selectClause)
+        .eq("parcel_draft_id", cleanRecordId)
+        .eq("hub_id", hubId)
+        .maybeSingle<ParcelHubRecordRow>();
+
+      if (!byDraftId.error && byDraftId.data) {
+        finalRecord = byDraftId.data;
+        console.log(`[updateParcelStatus] lookup by parcel_draft_id: FOUND`);
+      } else {
+        console.log(`[updateParcelStatus] lookup by parcel_draft_id: not found err=${byDraftId.error?.message}`);
+      }
+    }
 
     if (!finalRecord) {
       const { data: draft, error: draftError } = await admin
@@ -601,44 +752,71 @@ export class OperatorDashboardService {
         .eq("id", cleanRecordId)
         .maybeSingle();
 
+      console.log(`[updateParcelStatus] draft lookup: ${draft ? `FOUND status=${draft.status} drop_off_point_id=${draft.drop_off_point_id}` : `not found err=${draftError?.message}`}`);
+
       if (draftError) {
         throw new InternalServerErrorException("Unable to load the parcel draft details.");
       }
 
-      if (draft && await this.draftBelongsToHub(draft.id, draft.drop_off_point_id, hubId)) {
+      // If the draft exists and is submitted, trust that it belongs to this hub
+      if (draft && draft.status === "submitted") {
         const nowIso = new Date().toISOString();
         const dbStatus = mapParcelStatusToDatabase(normalized);
-        const { data: created, error: createError } = await admin
+
+        console.log(`[updateParcelStatus] auto-creating hub record for draft=${draft.id} hub=${hubId} status=${dbStatus}`);
+
+        // Try insert with operator_user_id; fall back without it if the column doesn't exist
+        let created: ParcelHubRecordRow | null = null;
+
+        const insertPayloadFull = {
+          parcel_draft_id: draft.id,
+          hub_id: hubId,
+          operator_user_id: session.userId,
+          status: dbStatus,
+          received_at: nowIso,
+          picked_up_at: dbStatus === "picked_up" ? nowIso : null,
+        };
+
+        const withOperator = await admin
           .schema("parcel")
           .from("parcel_hub_records")
-          .insert({
-            parcel_draft_id: draft.id,
-            hub_id: hubId,
-            operator_user_id: session.userId,
-            status: dbStatus,
-            received_at: nowIso,
-            picked_up_at: dbStatus === "picked_up" ? nowIso : null,
-          })
-          .select(`
-            id, hub_id, status, storage_location, received_at, picked_up_at,
-            parcel_drafts (
-              id, user_id, tracking_number, sender_name, receiver_name, receiver_phone,
-              pickup_address, delivery_address, distance_text, service_id, service_price,
-              drop_off_point_id, drop_off_point_name, drop_off_point_address, status,
-              parcel_draft_items ( id, size, quantity, item_type )
-            )
-          `)
+          .insert(insertPayloadFull)
+          .select(selectClause)
           .single<ParcelHubRecordRow>();
 
-        if (createError || !created) {
+        if (withOperator.error) {
+          console.warn("[updateParcelStatus] Insert with operator_user_id failed:", withOperator.error.message, withOperator.error.details);
+          const { operator_user_id: _omit, ...insertPayloadSlim } = insertPayloadFull;
+          const withoutOperator = await admin
+            .schema("parcel")
+            .from("parcel_hub_records")
+            .insert(insertPayloadSlim)
+            .select(selectClause)
+            .single<ParcelHubRecordRow>();
+
+          if (withoutOperator.error || !withoutOperator.data) {
+            console.error("[updateParcelStatus] Fallback insert failed:", withoutOperator.error?.message, withoutOperator.error?.details, withoutOperator.error?.hint);
+            throw new InternalServerErrorException("Unable to automatically register this parcel at the hub.");
+          }
+          created = withoutOperator.data;
+        } else {
+          created = withOperator.data;
+        }
+
+        if (!created) {
           throw new InternalServerErrorException("Unable to automatically register this parcel at the hub.");
         }
 
         finalRecord = created;
+      } else {
+        console.log(`[updateParcelStatus] draft not found or not submitted: draft=${JSON.stringify(draft)}`);
       }
     }
 
-    if (!finalRecord) throw new NotFoundException("Parcel record not found at this hub.");
+    if (!finalRecord) {
+      console.error(`[updateParcelStatus] FINAL: no record found for recordId="${recordId}" cleanRecordId="${cleanRecordId}" hubId="${hubId}"`);
+      throw new NotFoundException("Parcel record not found at this hub.");
+    }
 
     const draft = getDraftRelation(finalRecord.parcel_drafts);
     const nowIso = new Date().toISOString();
@@ -646,10 +824,37 @@ export class OperatorDashboardService {
     const recordPatch: Record<string, unknown> = { status: dbStatus, updated_at: nowIso };
     if (dbStatus === "picked_up") recordPatch.picked_up_at = nowIso;
 
-    const { error: updateError } = await admin
+    // Build the update query — use parcel_draft_id when the record has no id (null PK)
+    const draftIdForUpdate = draft?.id ?? cleanRecordId;
+    let updateQuery = admin
       .schema("parcel")
-      .from("parcel_hub_records").update(recordPatch).eq("id", finalRecord.id).eq("hub_id", hubId);
-    if (updateError) throw new InternalServerErrorException("Unable to update parcel status.");
+      .from("parcel_hub_records")
+      .update(recordPatch)
+      .eq("hub_id", hubId);
+
+    if (finalRecord.id) {
+      updateQuery = updateQuery.eq("id", finalRecord.id);
+    } else {
+      // Row has no id — match by parcel_draft_id instead
+      console.log(`[updateParcelStatus] record has null id, updating by parcel_draft_id="${draftIdForUpdate}"`);
+      updateQuery = updateQuery.eq("parcel_draft_id", draftIdForUpdate);
+    }
+
+    const { error: updateError } = await updateQuery;
+
+    if (updateError) {
+      console.error("[updateParcelStatus] failed to update parcel_hub_records", {
+        recordId: finalRecord.id,
+        cleanRecordId,
+        hubId,
+        dbStatus,
+        recordPatch,
+        error: updateError,
+      });
+      throw new InternalServerErrorException(
+        `Unable to update parcel status. ${updateError.message}`,
+      );
+    }
 
     const progress = TRACKING_PROGRESS_MAP[normalized as keyof typeof TRACKING_PROGRESS_MAP];
     if (draft?.id) {
@@ -678,10 +883,26 @@ export class OperatorDashboardService {
       );
     }
 
-    const refreshed = await this.listHubParcelRows(hubId);
-    const updated = refreshed.find((r) => r.id === finalRecord.id);
-    if (!updated) throw new InternalServerErrorException("Unable to load the updated parcel record.");
-    return { parcel: formatHubParcelRow(updated) };
+    // Refresh — re-query the specific record directly instead of scanning all hub rows
+    let refreshQuery = admin
+      .schema("parcel")
+      .from("parcel_hub_records")
+      .select(selectClause)
+      .eq("hub_id", hubId);
+
+    if (finalRecord.id) {
+      refreshQuery = refreshQuery.eq("id", finalRecord.id);
+    } else {
+      refreshQuery = refreshQuery.eq("parcel_draft_id", draftIdForUpdate);
+    }
+
+    const { data: updatedRow } = await refreshQuery.maybeSingle<ParcelHubRecordRow>();
+
+    if (!updatedRow) {
+      // Return the in-memory record if the refresh query fails
+      return { parcel: formatHubParcelRow({ ...finalRecord, status: dbStatus }) };
+    }
+    return { parcel: formatHubParcelRow(updatedRow) };
   }
 
   async dispatchToDriver(session: SessionPayload, recordId: string) {

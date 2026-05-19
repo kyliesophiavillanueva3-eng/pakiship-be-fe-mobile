@@ -35,5 +35,6 @@ export type RootStackParamList = {
   OperatorProfile: undefined;
   ReceiveParcel: undefined;
   ManualEntry: undefined;
+  QRScanner: undefined;
   RateReview: undefined;
 };

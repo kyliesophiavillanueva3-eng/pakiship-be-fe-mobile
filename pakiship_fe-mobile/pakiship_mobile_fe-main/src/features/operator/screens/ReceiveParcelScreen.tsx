@@ -12,7 +12,7 @@ import { COLORS } from "../types/colors";
 import { fetchPendingParcels, receiveParcel, fetchHubSummary } from "../services/operatorApi";
 
 interface HubParcel {
-  id: string;
+  id: string | null;
   trackingNumber: string;
   sender: string;
   recipient: string;
@@ -20,6 +20,7 @@ interface HubParcel {
   status: string;
   arrivalTime?: string;
   storageLocation: string | null;
+  draftId?: string | null;
 }
 
 const SIZE_COLORS: Record<string, { text: string; bg: string }> = {
@@ -91,9 +92,15 @@ export default function ReceiveParcelScreen() {
 
   async function handleScanConfirmed() {
     if (!scanParcel) return;
+    const recordId = scanParcel.id ?? (scanParcel.draftId ? `incoming-${scanParcel.draftId}` : null);
+    if (!recordId) {
+      Alert.alert("Error", "Cannot identify this parcel. Please try manual entry.");
+      setScanParcel(null);
+      return;
+    }
     try {
       setProcessing(true);
-      await receiveParcel(scanParcel.id);
+      await receiveParcel(recordId);
       Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
       setShowSuccess(true);
       loadData();
@@ -191,8 +198,8 @@ export default function ReceiveParcelScreen() {
             <Feather name="package" size={32} color={COLORS.textMuted} />
             <Text style={styles.emptyText}>No pending drop-offs</Text>
           </View>
-        ) : filteredPending.map((parcel) => (
-          <View key={parcel.id} style={styles.parcelCard}>
+        ) : filteredPending.map((parcel, index) => (
+          <View key={parcel.id ?? `pending-${index}`} style={styles.parcelCard}>
             <View style={styles.parcelCardHeader}>
               <View style={styles.trackingPill}><Text style={styles.parcelTrack}>{parcel.trackingNumber}</Text></View>
               <SizeBadge size={parcel.packageSize} />
@@ -231,8 +238,8 @@ export default function ReceiveParcelScreen() {
           <Text style={styles.receivedCount}>{filteredReceived.length} received</Text>
         </View>
 
-        {filteredReceived.map((parcel) => (
-          <View key={parcel.id} style={styles.receivedCard}>
+        {filteredReceived.map((parcel, index) => (
+          <View key={parcel.id ?? `received-${index}`} style={styles.receivedCard}>
             <View style={styles.receivedCardLeft}>
               <View style={styles.receivedCardHeader}>
                 <View style={styles.trackingPill}><Text style={styles.parcelTrack}>{parcel.trackingNumber}</Text></View>
